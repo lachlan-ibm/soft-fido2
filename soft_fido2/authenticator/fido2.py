@@ -203,10 +203,10 @@ class Fido2Authenticator(object):
     def _parse_credential_id_plaintext(cls, plaintext: bytes):
         """Parse plaintext from F1D0 credential ID.
         
-        Format: [2 bytes COSE alg][32 bytes key material] = 34 bytes
+        Format: [2 bytes COSE alg][byte key material]
         
         Args:
-            plaintext: 34-byte decrypted plaintext
+            plaintext: byte decrypted plaintext
             
         Returns:
             tuple: (cose_alg, key_material)
@@ -214,10 +214,12 @@ class Fido2Authenticator(object):
         Raises:
             ValueError: If plaintext length is invalid
         """
-        if len(plaintext) != 34:
-            raise ValueError(f"Invalid credential ID plaintext length: {len(plaintext)} (expected 34)")
+        if len(plaintext) < 2:
+            raise ValueError("Invalid plaintext length :: missing alg id")
         cose_alg = int.from_bytes(plaintext[0:2], byteorder="big", signed=True)
-        key_material = plaintext[2:34]
+        key_material = plaintext[2:]
+        if len(key_material) != KeyUtils.get_key_len_from_alg_id(cose_alg):
+                    raise ValueError("Invalid plaintext length :: invalid key material")
         return cose_alg, key_material
 
     def _get_credential_id_bytes(self, keyPair, alg_id=None):

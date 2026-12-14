@@ -24,7 +24,7 @@ def test_Cred_Id_As_Encrypted_Key():
     skey = SymmetricKey(SymmetricKey.generate_key())
     
     # Generate keypair
-    cose_alg = -7  # ES256
+    cose_alg = -36  # ES512
     kp = KeyPair.generate_ecdsa()
     
     # Create authenticator and generate credential ID
@@ -40,7 +40,7 @@ def test_Cred_Id_As_Encrypted_Key():
     
     # Verify metadata matches
     assert decrypted_cose_alg == cose_alg, "COSE algorithm mismatch"
-    assert len(key_material) == 32, "Key material should be 32 bytes"
+    assert len(key_material) == 66, "Key material should be 66 bytes"
     
     # Reconstruct keypair from credential ID (use raw bytes, not base64-encoded)
     rebuilt_kp = Fido2Authenticator._get_key_pair_from_credential_id(credIdBytes, skey)
@@ -54,7 +54,7 @@ def test_Cred_Id_As_Fernet_Encrypted_Key():
     fkey = Fernet(Fernet.generate_key())
     
     # Generate keypair
-    cose_alg = -7  # ES256
+    cose_alg = -36  # ES512
     kp = KeyPair.generate_ecdsa()
     
     # Create authenticator and generate credential ID
@@ -70,7 +70,7 @@ def test_Cred_Id_As_Fernet_Encrypted_Key():
     
     # Verify metadata matches
     assert decrypted_cose_alg == cose_alg, "COSE algorithm mismatch"
-    assert len(key_material) == 32, "Key material should be 32 bytes"
+    assert len(key_material) == 66, "Key material should be 32 bytes"
     
     # Reconstruct keypair from credential ID (use raw bytes, not base64-encoded)
     rebuilt_kp = Fido2Authenticator._get_key_pair_from_credential_id(credIdBytes, fkey)
@@ -82,7 +82,7 @@ def test_Cred_Id_As_Fernet_Encrypted_Key():
 def test_CredId_As_Symmetric_Key():
     """Test Prefix credential ID generation with symmetric key"""
     seed = SymmetricKey.generate_key()
-    kp = KeyPair.generate_ecdsa()
+    kp = KeyPair._generate_ecdsa256()
     authenticator = Fido2Authenticator(keyPair=kp, sKey=SymmetricKey(seed))
     
     # Generate credential ID with F1D0 format
@@ -104,7 +104,7 @@ def test_CredId_migrate_fernet_to_symkey():
     auth_fernet = Fido2Authenticator(keyPair=kp, fKey=fk)
     assert auth_fernet.kp, "Authenticator Key Pair not found"
     
-    cose_alg = -7
+    cose_alg = -36
     cred_id_fernet = auth_fernet._get_credential_id_bytes(kp, alg_id=cose_alg)
     assert cred_id_fernet[:len(Fido2Authenticator.CRED_PREFIX)] == Fido2Authenticator.CRED_PREFIX
     
@@ -119,7 +119,7 @@ def test_CredId_with_prefix():
     skey = SymmetricKey(SymmetricKey.generate_key())
     
     # Generate keypair
-    cose_alg = -7  # ES256
+    cose_alg = -36  # ES512
     kp = KeyPair.generate_ecdsa()
     
     authenticator = Fido2Authenticator(keyPair=kp, sKey=skey)
@@ -147,7 +147,9 @@ def test_F1D0_round_trip_all_algorithms():
     
     # Test EC and ML-DSA algorithms
     test_cases = [
-        (-7, "ES256", lambda: KeyPair.generate_ecdsa()),
+        (-7, "ES256", lambda: KeyPair._generate_ecdsa256()),
+        (-35, "ES384", lambda: KeyPair._generate_ecdsa384()),
+        (-36, "ES521", lambda: KeyPair.generate_ecdsa()),
         (-48, "ML-DSA-44", lambda: KeyPair.generate_mldsa("ML-DSA-44")),
         (-49, "ML-DSA-65", lambda: KeyPair.generate_mldsa("ML-DSA-65")),
         (-50, "ML-DSA-87", lambda: KeyPair.generate_mldsa("ML-DSA-87")),

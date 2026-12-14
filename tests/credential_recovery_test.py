@@ -73,7 +73,7 @@ def create_authenticator_with_key(rp_id, key_type="fernet"):
             - cose_alg is the COSE algorithm identifier
     """
     # Generate a key pair for the authenticator
-    ca_key_pair = KeyPair.generate_ecdsa()
+    ca_key_pair = KeyPair._generate_ecdsa256()
     
     # Generate a seed from the RP ID
     if not rp_id:
@@ -83,7 +83,7 @@ def create_authenticator_with_key(rp_id, key_type="fernet"):
     
     # Generate credential keypair
     cose_alg = -7  # ES256
-    kp = KeyPair.generate_ecdsa()
+    kp = KeyPair._generate_ecdsa256()
     
     # Create the appropriate key type
     if key_type.lower() == "fernet":

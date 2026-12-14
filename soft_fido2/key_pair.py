@@ -25,6 +25,7 @@ from .cert_utils import CertUtils
 @dataclass(frozen=True)
 class _KeyConfig:
     alg_id: int
+    key_len: int
     extract_key: Callable[[Any], bytes]
     recover_key: Callable[[bytes], Any]
     requires_hash: bool
@@ -81,48 +82,55 @@ class KeyUtils(object):
     # Maps private key types to their COSE algorithm IDs and key extraction methods
     _KEY_TYPE_CONFIG: ClassVar[dict[Any, _KeyConfig]] = {
         (ec.EllipticCurvePrivateKey, hashes.SHA256): _KeyConfig(
-            alg_id=-7,           # ES256 (ECDSA with SHA-256)
+            alg_id=-7, key_len=32, # ES256 (ECDSA with SHA-256)
             extract_key=_extract_ec_key,
             recover_key=_recover_ec_p256,
             requires_hash=True,
         ),
         (ec.EllipticCurvePrivateKey, hashes.SHA384): _KeyConfig(
-            alg_id=-35,          # ES384 (ECDSA with SHA-384)
+            alg_id=-35, key_len=48, # ES384 (ECDSA with SHA-384)
             extract_key=_extract_ec_key,
             recover_key=_recover_ec_p384,
             requires_hash=True,
         ),
         (ec.EllipticCurvePrivateKey, hashes.SHA512): _KeyConfig(
-            alg_id=-36,          # ES512 (ECDSA with SHA-512)
+            alg_id=-36, key_len=66, # ES512 (ECDSA with SHA-512)
             extract_key=_extract_ec_key,
             recover_key=_recover_ec_p521,
             requires_hash=True,
         ),
         ed25519.Ed25519PrivateKey: _KeyConfig(
-            alg_id=-8,           # EdDSA / Ed25519
+            alg_id=-8, key_len=32, # EdDSA / Ed25519
             extract_key=_extract_raw_key,
             recover_key=_recover_ed25519,
             requires_hash=False,
         ),
         mldsa.MLDSA44PrivateKey: _KeyConfig(
-            alg_id=-48,          # ML-DSA-44
+            alg_id=-48, key_len=32, # ML-DSA-44
             extract_key=_extract_raw_key,
             recover_key=_recover_mldsa44,
             requires_hash=False,
         ),
         mldsa.MLDSA65PrivateKey: _KeyConfig(
-            alg_id=-49,          # ML-DSA-65
+            alg_id=-49, key_len=32, # ML-DSA-65
             extract_key=_extract_raw_key,
             recover_key=_recover_mldsa65,
             requires_hash=False,
         ),
         mldsa.MLDSA87PrivateKey: _KeyConfig(
-            alg_id=-50,          # ML-DSA-87
+            alg_id=-50, key_len=32, # ML-DSA-87
             extract_key=_extract_raw_key,
             recover_key=_recover_mldsa87,
             requires_hash=False,
         ),
     }
+
+    @classmethod
+    def get_key_len_from_alg_id(cls, alg_id):
+        for config in cls._KEY_TYPE_CONFIG.values():
+            if config.alg_id == alg_id:
+                return config.key_len
+        raise ValueError(f"Unsupported algorithm ID: {alg_id}")
 
     @classmethod
     def _normalize_passkey_seed_info(cls, info=None):
