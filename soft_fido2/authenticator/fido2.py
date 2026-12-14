@@ -190,17 +190,13 @@ class Fido2Authenticator(object):
         
         Args:
             cose_alg: COSE algorithm identifier (e.g., -7 for ES256, -48 for ML-DSA-44)
-            key_material: 32-byte private key material
+            key_material: bytes of private key material
             
         Returns:
-            bytes: 34-byte plaintext to be encrypted
-            
-        Raises:
-            ValueError: If key_material is not 32 bytes
+            bytes: byte plaintext to be encrypted
+
         """
         cose_alg_bytes = cose_alg.to_bytes(2, byteorder="big", signed=True)
-        if len(key_material) != 32:
-            raise ValueError("key_material must be 32 bytes")
         return cose_alg_bytes + key_material
 
     @classmethod
