@@ -88,7 +88,7 @@ def test_Signing_EC(fido2_server, fido2_user):
     cdj = base64.urlsafe_b64decode(str(rsp["clientDataJSON"]))
     clientDataHash = hashlib.sha256(cdj).digest()
     authData = base64.urlsafe_b64decode(str(rsp["authenticatorData"]))
-    authenticator.kp.get_public().verify(base64.urlsafe_b64decode(rsp["signature"]), authData + clientDataHash, ec.ECDSA(hashes.SHA256()))
+    authenticator.kp.get_public().verify(base64.urlsafe_b64decode(rsp["signature"]), authData + clientDataHash, ec.ECDSA(hashes.SHA512()))
 
 def test_Signing_ML(fido2_server, fido2_user):
     kp = KeyPair.generate_mldsa()

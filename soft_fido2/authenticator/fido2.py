@@ -106,8 +106,15 @@ class Fido2Authenticator(object):
         # Generate a new key pair if we still don't have one
         if self.kp is None:
             self.kp = KeyPair.generate_ecdsa()
-            self.hashAlg = hashes.SHA512()
             self.cib = None  # Force regeneration
+
+        if isinstance(self.kp.get_public(), ec.EllipticCurvePublicKey):
+            self.hashAlg = { ## Try and guess the correct hash alg for EC key
+                'secp256r1': hashes.SHA256(),
+                'secp384r1': hashes.SHA384(),
+                'secp521r1': hashes.SHA512(),
+            }.get(self.kp.get_public().curve.name, self.hashAlg)
+
 
     @classmethod
     def _urlb64_decode(cls, b64String):
