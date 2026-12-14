@@ -41,7 +41,7 @@ class Fido2Authenticator(object):
         
         Args:
             keyPair (KeyPair, optional): Public/private key pair to sign challenges with.
-                    Default = None (EC 256 key will be generated)
+                    Default = None (EC 512 key will be generated)
             credId (bytes, optional): Credential ID (raw bytes) to use with authenticator.
                     Default = None (will be derived from keyPair)
             aaguid (List[int], optional): AAGUID to associate with authenticator.
@@ -106,6 +106,7 @@ class Fido2Authenticator(object):
         # Generate a new key pair if we still don't have one
         if self.kp is None:
             self.kp = KeyPair.generate_ecdsa()
+            self.hashAlg = hashes.SHA512()
             self.cib = None  # Force regeneration
 
     @classmethod
