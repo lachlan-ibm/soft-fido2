@@ -459,6 +459,22 @@ class Fido2Authenticator(object):
         clientDataDict = {'origin': origin, 'challenge': self._urlb64_encode(pk['challenge']), 'type': mode}
         return json.dumps(clientDataDict)
 
+    def process_extension_inputs(self, extension_inputs, public_key):
+        ext_outputs = {}
+        if 'credProps' in extension_inputs:
+            ext_outputs['credProps'] ={'rk': public_key.get('requireResidentKey', False)}
+        if 'prf' in extension_inputs:
+            prf_in = extension_inputs['prf']
+            if 'eval' not in extension_inputs['prf']:
+                raise RuntimeError(f"Unsupported prf extension format :: {prf_in}")
+            salt1 = hashlib.sha256(b"WebAuthn PRF").digest()
+            if 'second' in prf_in:
+                salt2 = hashlib.sha256(b"WebAuthn PRF").digest()
+            prf_in['hmac-secret'] = True
+            ext_outputs['prf'] = {}
+        
+        return cbor.dumps(ext_outputs) if ext_outputs else None
+
     def process_attested_credential_data(self, publicKey, credIdBytes):
         """create the attested credentail data for attestation requets
 
@@ -478,7 +494,7 @@ class Fido2Authenticator(object):
         attestedCredDataBytes += cbor.dumps(credPublicKeyCOSE)
         return attestedCredDataBytes
 
-    def build_authenticator_data(self, pk, attStmtFmt, keyPair, uv, up=True, be=False, bs=False):
+    def build_authenticator_data(self, pk, attStmtFmt, keyPair, uv, up=True, be=False, bs=False, ext_inputs=None):
         """Create the authenticator data for the attestation or assertion request.
 
         Args:
@@ -530,6 +546,10 @@ class Fido2Authenticator(object):
             if self.cib is None:
                 self.cib = self._get_credential_id_bytes(keyPair)
             authDataBytes += self.process_attested_credential_data(keyPair.get_public(), self.cib)
+        if ext_inputs:
+            ext_outputs = self.process_extension_inputs(ext_inputs, pk)
+            if ext_outputs:
+                authDataBytes += ext_outputs
         authData = bytes(authDataBytes)
         return authData
 

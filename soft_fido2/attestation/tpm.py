@@ -2,10 +2,13 @@ import struct
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
 from ..cert_utils import CertUtils
 from ..key_pair import KeyUtils
+
+_TPM_HASH_ID = {"sha256": 0x000B, "sha384": 0x000C, "sha512": 0x000D}
+_TPM_CURVE_ID = {"secp256r1": 0x0003, "secp384r1": 0x0004, "secp521r1": 0x0005}
 
 
 def _build_rsa_public_area(keyPair):
@@ -25,32 +28,26 @@ def _build_rsa_public_area(keyPair):
     return bytes(pubArea)
 
 
-def _build_ec_public_area(keypair):
-    pubArea = []
-    pubArea += [0, 0x23] # TPM_ALG_ID = TPM_ALG_ECC
-    pubArea += [0, 0x0B] # TPM_ALG_SHA256
-    pubArea += [0] * 4   # TPMA_OBJECT
-    pubArea += [0] * 2   # authPolicy
-    pubArea += [0, 0x10] # symmetric = TPM_ALG_NULL
-    pubArea += [0, 0x10] # scheme = TPM_ALG_NULL
-    pubArea += [0, 0x03] # curve_id == TPM_ECC_NIST_P256
-    pubArea += [0, 0x10] # kdf == TPM_ALG_NULL
-    xBytes = KeyUtils._long_to_bytes(keypair.get_public().public_numbers().x)
-    xByteLen = struct.pack("!H", len(xBytes))
-    pubArea += [xByteLen[0], xByteLen[1]]
-    pubArea += xBytes
-    yBytes = KeyUtils._long_to_bytes(keypair.get_public().public_numbers().y)
-    yByteLen = struct.pack("!H", len(yBytes))
-    pubArea += [yByteLen[0], yByteLen[1]]
-    pubArea += yBytes
-    return bytes(pubArea)
+def _build_ec_public_area(keypair, name_alg):
+    pub = keypair.get_public()
+    coord_len = (pub.curve.key_size + 7) // 8
+    nums = pub.public_numbers()
+    return b"".join([
+        struct.pack("!HH", 0x0023, _TPM_HASH_ID[name_alg.name]),  # TPM_ALG_ECC, nameAlg
+        bytes(4),                                                 # TPMA_OBJECT
+        bytes(2),                                                 # authPolicy
+        struct.pack("!HH", 0x0010, 0x0010),                       # symmetric, scheme = TPM_ALG_NULL
+        struct.pack("!HH", _TPM_CURVE_ID[pub.curve.name], 0x0010),  # curveID, kdf = TPM_ALG_NULL
+        struct.pack("!H", coord_len), nums.x.to_bytes(coord_len, "big"),
+        struct.pack("!H", coord_len), nums.y.to_bytes(coord_len, "big"),
+    ])
 
 
-def _build_cert_info(attsToSign, pubInfo):
+def _build_cert_info(attsToSign, pubInfo, hash_alg):
     certInfo = [0xFF, 0x54, 0x43, 0x47] # TPM_GENERATED
     certInfo += [0x80, 0x17]             # TPM_ST_ATTEST_CERTIFY
     certInfo += [0] * 2                  # qualified signer length
-    digest = hashes.Hash(hashes.SHA256())
+    digest = hashes.Hash(hash_alg)
     digest.update(attsToSign)
     sigHash = digest.finalize()
     sigHashLength = struct.pack("!H", len(sigHash))
@@ -60,8 +57,8 @@ def _build_cert_info(attsToSign, pubInfo):
     vendorId = struct.pack("!L", CertUtils.TPM_VENDOR_ID)
     certInfo += [0] * (8 - len(vendorId))
     certInfo += vendorId
-    attestedName = [0x00, 0x0B]  # name_alg
-    digest = hashes.Hash(hashes.SHA256())
+    attestedName = list(struct.pack("!H", _TPM_HASH_ID[hash_alg.name]))  # name_alg
+    digest = hashes.Hash(hash_alg)
     digest.update(pubInfo)
     attestedName += digest.finalize()
     attestedNameLength = struct.pack("!H", len(attestedName))
@@ -72,7 +69,7 @@ def _build_cert_info(attsToSign, pubInfo):
 
 
 def build_tpm_attestation_statement(atteStmtFmt, clientDataHash, authData, credIdBytes, keyPair,
-                                    *, ca_certificate, ca_key_pair, aaguid, **_):
+                                    *, ca_certificate, ca_key_pair, aaguid, hash_alg, **_):
     """Create an attestation statement with the TPM format.
 
     Args:
@@ -84,6 +81,7 @@ def build_tpm_attestation_statement(atteStmtFmt, clientDataHash, authData, credI
         ca_certificate: CA certificate for the x5c chain
         ca_key_pair (KeyPair): CA key pair used to sign the TPM cert
         aaguid (bytes): raw AAGUID bytes
+        hash_alg (hashes.HashAlgorithm): hash for EC keys (nameAlg, extraData, ECDSA); RSA stays SHA-256
 
     Returns:
         dict: TPM attestation statement
@@ -109,17 +107,14 @@ def build_tpm_attestation_statement(atteStmtFmt, clientDataHash, authData, credI
 
     # Build sign data
     toSign = bytes([*authData, *clientDataHash])
-    pubArea = _build_rsa_public_area(keyPair) if isinstance(keyPair.get_public(), rsa.RSAPublicKey) \
-              else _build_ec_public_area(keyPair)
-    certInfo = _build_cert_info(toSign, pubArea)
-    theHash = hashes.SHA256()
-    if isinstance(keyPair.get_public(), rsa.RSAPublicKey):
+    isRsa = isinstance(keyPair.get_public(), rsa.RSAPublicKey)
+    theHash = hashes.SHA256() if isRsa else hash_alg
+    pubArea = _build_rsa_public_area(keyPair) if isRsa else _build_ec_public_area(keyPair, theHash)
+    certInfo = _build_cert_info(toSign, pubArea, theHash)
+    if isRsa:
         sig = keyPair.get_private().sign(certInfo, padding.PKCS1v15(), theHash)
     else:
-        digest = hashes.Hash(hashes.SHA256())
-        digest.update(certInfo)
-        sig = keyPair.get_private().sign(digest.finalize(),
-                                         ec.ECDSA(utils.Prehashed(theHash)))
+        sig = keyPair.get_private().sign(certInfo, ec.ECDSA(theHash))
 
     return {
         u"pubArea": pubArea,

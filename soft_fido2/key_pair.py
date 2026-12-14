@@ -419,11 +419,13 @@ class KeyUtils(object):
                    -2: pn.e.to_bytes((pn.e.bit_length() + 7) // 8, byteorder='big')
                  }
         elif isinstance(publicKey, ec.EllipticCurvePublicKey):
+            coord_len = (publicKey.curve.key_size + 7) // 8
             return {1: 2,
                     3: cls.get_alg_id_from_pubkey_and_hash(publicKey, alg, eckx),
-                    -1: 1,
-                    -2: cls._long_to_bytes(publicKey.public_numbers().x),
-                    -3: cls._long_to_bytes(publicKey.public_numbers().y)
+                    # COSE crv (RFC 9053): 1=P-256, 2=P-384, 3=P-521
+                    -1: {'secp256r1': 1, 'secp384r1': 2, 'secp521r1': 3}.get(publicKey.curve.name, -1),
+                    -2: publicKey.public_numbers().x.to_bytes(coord_len, 'big'),
+                    -3: publicKey.public_numbers().y.to_bytes(coord_len, 'big')
                 }
         elif isinstance(publicKey, ed25519.Ed25519PublicKey):
             return {1: 6,
@@ -908,7 +910,16 @@ class KeyPair(object):
         return cls(privateKey, publicKey)
 
     @classmethod
-    def generate_ecdsa(cls, curve=ec.SECP256R1(), backend=default_backend()):
+    def _generate_ecdsa256(cls, backend=default_backend()):
+        return cls.generate_ecdsa(ec.SECP256R1(), backend)
+
+    @classmethod
+    def _generate_ecdsa384(cls, backend=default_backend()):
+        return cls.generate_ecdsa(ec.SECP384R1(), backend)
+        
+
+    @classmethod
+    def generate_ecdsa(cls, curve: ec.EllipticCurve = ec.SECP521R1(), backend=default_backend()):
         privateKey = ec.generate_private_key(curve, backend)
         publicKey = privateKey.public_key()
         return cls(privateKey, publicKey)
@@ -918,6 +929,14 @@ class KeyPair(object):
         privateKey = ed25519.Ed25519PrivateKey.generate()
         publicKey = privateKey.public_key()
         return cls(privateKey, publicKey)
+
+    @classmethod
+    def _generate_mldsa67(cls, seed=None):
+        return cls.generate_mldsa("ML-DSA-67", seed)
+
+    @classmethod
+    def _generate_mldsa44(cls, seed=None):
+        return cls.generate_mldsa("ML-DSA-85", seed)
 
     @classmethod
     def generate_mldsa(cls, alg="ML-DSA-44", seed=None):

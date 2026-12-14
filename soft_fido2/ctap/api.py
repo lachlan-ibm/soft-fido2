@@ -214,12 +214,12 @@ class AuthenticatorAPI(object):
         with cls._lock:
             if cid not in cls._open_keys:
                 cls._open_keys[cid] = {
-                    'pin_token_kp': KeyPair.generate_ecdsa(),
+                    'pin_token_kp': KeyPair._generate_ecdsa256(),
                     'tStart': time.time()
                 }
             elif 'pin_token_kp' not in cls._open_keys[cid]:
                 # Add pin token key to existing CID entry
-                cls._open_keys[cid]['pin_token_kp'] = KeyPair.generate_ecdsa()
+                cls._open_keys[cid]['pin_token_kp'] = KeyPair._generate_ecdsa256()
             
             return cls._open_keys[cid]['pin_token_kp']
 
@@ -536,6 +536,8 @@ class AuthenticatorAPI(object):
             return -49
         elif -50 in supported_algs:
             return -50
+        elif -36 in supported_algs:
+            return -36
         elif -7 in supported_algs:
             return -7
         # Fallback to ES256 if nothing matches
@@ -570,9 +572,13 @@ class AuthenticatorAPI(object):
             info=cls._get_hkdf_info()
         )
         skey = SymmetricKey(seed.decode())
-        kp = {-48: KeyPair.generate_mldsa,
-                       -49: KeyPair.generate_mldsa,
-                       -50: KeyPair.generate_mldsa}.get(
+        kp = {-7: KeyPair._generate_ecdsa256,
+                       -35: KeyPair._generate_ecdsa384,
+                       -36: KeyPair.generate_ecdsa,
+                       -48: KeyPair._generate_mldsa44,
+                       -49: KeyPair._generate_mldsa67,
+                       -50: KeyPair.generate_mldsa
+                       }.get(
                             cls._select_algorithm(pubKeyCredParams), KeyPair.generate_ecdsa)()
         authenticator = Fido2Authenticator(
             keyPair=kp,
