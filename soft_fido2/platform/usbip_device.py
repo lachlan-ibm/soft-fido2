@@ -34,7 +34,6 @@ from typing import Optional
 
 from ..ctap.packet import BaseStructure as _BaseStructure, bcolors, colour_print, CTAPHIDInitPkt, CTAPHIDSeqPkt
 from ..ctap import CBORCommand
-from enum import Enum
 
 def print_bytes(*args):
     result = ""
@@ -880,20 +879,7 @@ class CTAP2USBIPDevice(USBDevice):
             return
     
     def ctaphid_msg(self, usb_req):
-        """CTAPHID_MSG: Handle U2F legacy commands
-        
-        Args:
-            usb_req: USB request with U2F message
-        """
-        
-        class U2FCommand(Enum):
-            U2F_VERSION = 0x0
-            U2F_REGISTER = 0x1
-            U2F_AUTHENTICATE = 0x2
-            U2F_VER = 0x03
-        
-        # Only supporting extended length encoding, section 3.1.3
-        # https://fidoalliance.org/specs/fido-u2f-v1.2-ps-20170411/fido-u2f-raw-message-formats-v1.2-ps-20170411.html
+        """CTAPHID_MSG: U2F (CTAP1) — routed through U2FHandler so the shared UP gate applies."""
         cid = usb_req.data_frame[0:4]
         if cid not in self.cids:
             colour_print(colour=bcolors.FAIL, component='CTAP2USBIPDevice.ctaphid_msg',
@@ -905,24 +891,10 @@ class CTAP2USBIPDevice(USBDevice):
                     msg='cmd = {}; bcnt = {}; apdu = {}'.format(
                         self._bytes_to_str(cmd), self._bytes_to_str(bcnt), apdu))
         
-        u2f_cla = apdu[:1]
-        u2f_ins = apdu[1:2]
-        u2f_p1 = apdu[2:3]
-        u2f_p2 = apdu[3:4]
-        u2f_lc = apdu[4:7]
-        u2f_data = apdu[7:]
-        colour_print(colour=bcolors.OKGREEN, component='CTAP2USBIPDevice.ctaphid_msg',
-                    msg='U2F Raw Message CLA = {}; INS = {}; P1 = {}; P2 = {}; Lc = {}'.format(
-                        u2f_cla, u2f_ins, u2f_p1, u2f_p2, u2f_lc))
-        
-        if u2f_cla == b'\x00' and u2f_ins == b'\x03':
-            # U2F_VERSION request, send the expected response
-            cborCmd = CBORCommand(cid, None, skip_init=True)
-            cborCmd.ctaphid_cmd = int.from_bytes(cmd, 'big')
-            cborCmd.bcnt = 6
-            cborCmd.response = list(b'U2F_V2')
-            self.cids[cid]['cborCmd'] = cborCmd
-            self.send_response_segment(cid, self.cids[cid]['cborCmd'])
+        rsp = CBORCommand(cid, None, skip_init=True)._u2f_req(
+            cid, int.from_bytes(cmd, 'big'), apdu)
+        self.cids[cid]['cborCmd'] = rsp
+        self.send_response_segment(cid, rsp)
     
     def ctaphid_ping(self, usb_req):
         """CTAPHID_PING: Echo data back"""

@@ -201,9 +201,9 @@ class U2FAuthenticator:
             app_id_hash || user_presence || client_data_hash
         using self.kp (the credential signing key recovered from the key handle).
 
-        No counter: U2F ceremonies always have user presence confirmed by the
-        get_info interaction, so a counter field carries no additional security
-        value in this implementation.
+        No counter: user presence is enforced by U2FHandler._require_up() before
+        this is called, so the user_presence byte is always 0x01 and a counter
+        field carries no additional security value in this implementation.
         """
         if len(app_id_hash) != 32:
             raise ValueError("app_id_hash must be 32 bytes")

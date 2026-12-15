@@ -860,7 +860,7 @@ class KeyUtils(object):
         if not isinstance(key, ec.EllipticCurvePrivateKey):
             raise ValueError(f"{key} must be an EllipticCurvePrivateKey")
         iv = secrets.token_bytes(16)
-        anon_kp = KeyPair.generate_ecdsa()
+        anon_kp = KeyPair.generate_ecdsa(key.curve)
         shared_raw = anon_kp.get_private().exchange(ec.ECDH(), key.public_key())
         
         # Hash the shared secret with SHA-256 to match Java's implementation

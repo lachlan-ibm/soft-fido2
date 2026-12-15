@@ -25,13 +25,30 @@ class U2FHandler:
         data = payload + sw
         rsp.response = list(data)
         rsp.bcnt = len(data)
+        rsp.response_ready = True
         return rsp
+
+    SW_CONDITIONS_NOT_SATISFIED = b'\x69\x85'
+
+    @staticmethod
+    def _require_up(cid, cbor_cmd_factory) -> bool:
+        """Single UP gate shared with CTAP2.
+
+        gather_user_presence() answers from the per-CID cache when a decision
+        exists: True for present/verified (CTAP2 getInfo, PIN token, earlier
+        U2F call), False for a cached denial. It honours SOFT_FIDO2_SKIP_UP.
+        With nothing cached it prompts, sends KEEPALIVE(UPNEEDED), waits, and
+        caches the decision (approve or deny).
+        """
+        return cbor_cmd_factory(cid, None, skip_init=True).gather_user_presence(context='u2f')
 
     @staticmethod
     def dispatch(cid, cmd_byte, apdu, cbor_cmd_factory):
         """
         Parse the CTAPHID_MSG APDU and dispatch to the appropriate U2F handler.
-        UP is not re-checked — already established during _get_info.
+        UP is enforced per-INS in register()/authenticate() via _require_up(),
+        sharing the CTAP2 UP cache. VERSION and AUTHENTICATE check-only (P1=0x07)
+        do not require UP.
         """
         u2f_cla  = apdu[0:1]
         u2f_ins  = apdu[1:2]
@@ -89,6 +106,12 @@ class U2FHandler:
         colour_print(colour=bcolors.OKPURPLE, component='U2FHandler.register',
                      msg='appIdHash={}'.format(app_id_hash.hex()))
 
+        if not U2FHandler._require_up(cid, cbor_cmd_factory):
+            colour_print(colour=bcolors.FAIL, component='U2FHandler.register',
+                         msg='User presence denied or timed out')
+            return U2FHandler.build_response(cid, cmd_byte, b'', cbor_cmd_factory,
+                                             sw=U2FHandler.SW_CONDITIONS_NOT_SATISFIED)
+
         plat_kp = KeyUtils._get_platform_kp()
         seed = KeyUtils.get_passkey_seed(
             app_id_hash.hex().encode(),
@@ -138,6 +161,15 @@ class U2FHandler:
             if key_handle.startswith(Fido2Authenticator.CRED_PREFIX):
                 return U2FHandler.build_response(cid, cmd_byte, b'', cbor_cmd_factory, sw=b'\x69\x85')
             return U2FHandler.build_response(cid, cmd_byte, b'', cbor_cmd_factory, sw=b'\x6a\x80')
+
+        if not key_handle.startswith(Fido2Authenticator.CRED_PREFIX):
+            return U2FHandler.build_response(cid, cmd_byte, b'', cbor_cmd_factory, sw=b'\x6a\x80')
+
+        if not U2FHandler._require_up(cid, cbor_cmd_factory):
+            colour_print(colour=bcolors.FAIL, component='U2FHandler.authenticate',
+                         msg='User presence denied or timed out')
+            return U2FHandler.build_response(cid, cmd_byte, b'', cbor_cmd_factory,
+                                             sw=U2FHandler.SW_CONDITIONS_NOT_SATISFIED)
 
         plat_kp = KeyUtils._get_platform_kp()
         seed = KeyUtils.get_passkey_seed(

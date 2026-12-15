@@ -238,7 +238,11 @@ class CBORCommand(object):
             colour_print(colour=bcolors.OKGREEN, component='Authenticator.gather_user_presence',
                     msg=f'Using cached UP for context: {context}')
             return True
-        
+
+        if AuthenticatorAPI.get_user_state(self.cid) == "denied":
+            colour_print(colour=bcolors.FAIL, component='Authenticator.gather_user_presence',
+                    msg=f'Using cached UP denial for context: {context}')
+            return False
         
         result_queue = queue.Queue()
         
@@ -310,6 +314,7 @@ class CBORCommand(object):
                     return True
                 else: # User rejected, CLOSE_EVENT, or timeout. Signal the UI to dismiss the notification
                     MessageQueue.notify_sysapp.put(QueueMessageType.AUTH_RESPONSE)
+                    AuthenticatorAPI.cache_up(self.cid, "denied")
                     break
         
         # Cleanup
