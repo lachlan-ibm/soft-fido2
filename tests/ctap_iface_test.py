@@ -113,7 +113,7 @@ class TestCBORCommand:
         assert 'FIDO_2_1' in response_cbor[0x01]
         assert 'U2F_V2' not in response_cbor[0x01]
         assert 0x06 in response_cbor  # pin_protocols included
-        assert response_cbor[0x06] == [1]
+        assert response_cbor[0x06] == [2, 1]
         assert response_cbor[0x04].get('clientPin') is True
 
     def test_get_info_response_ctap1_mode(self, test_cid, mock_auth_api):
@@ -741,37 +741,6 @@ class TestAuthenticatorAPI:
         # Restore the original _open_keys value
         AuthenticatorAPI._open_keys = original_open_keys
 
-    def test_decapsulate(self, mock_pin_token_setup, mock_ec_cose_key, key_exchange_cid):
-        """Test the decapsulate method of AuthenticatorAPI."""
-        from cryptography.hazmat.primitives import hashes
-        
-        _, mock_private_key, mock_shared_point = mock_pin_token_setup
-        
-        # Create a mock for the public key
-        mock_public_key = MagicMock()
-        
-        # Mock the KeyUtils._bytes_to_long method
-        with patch('soft_fido2.key_pair.KeyUtils._bytes_to_long', return_value=123456):
-            # Mock the ec.EllipticCurvePublicNumbers constructor
-            with patch('soft_fido2.ctap.api.ec.EllipticCurvePublicNumbers', return_value=MagicMock()) as mock_ec_pub_nums:
-                # Mock the public_key method
-                mock_ec_pub_nums.return_value.public_key.return_value = mock_public_key
-                
-                # Call the decapsulate method with the CID parameter
-                result = AuthenticatorAPI.decapsulate(mock_ec_cose_key, key_exchange_cid)
-                
-                # Verify that the exchange method was called with the correct parameters
-                mock_private_key.exchange.assert_called_once()
-                args, kwargs = mock_private_key.exchange.call_args
-                assert 'ECDH' in str(args[0])  # Check if 'ECDH' is in the string representation
-                assert args[1] == mock_public_key
-                
-                # Verify that the result is a SHA-256 hash of the shared secret
-                hasher = hashes.Hash(hashes.SHA256())
-                hasher.update(mock_shared_point)
-                expected_result = hasher.finalize()
-                assert result == expected_result
-
     def test_get_pin_cose_key(self, mock_pin_token_setup, key_exchange_cid):
         """Test the get_pin_cose_key method of AuthenticatorAPI."""
         # Mock the KeyUtils.get_cose_key method
@@ -782,279 +751,41 @@ class TestAuthenticatorAPI:
             # Verify that the result is the expected COSE key
             assert result == {1: {'key': 'value'}}
 
-    # Constants for PIN request dictionary keys
-    PIN_REQ_PLATFORM_KEY = 3
-    PIN_REQ_PIN_HASH_ENC = 6
-    
-    @pytest.fixture
-    def mock_pin_req(self, mock_ec_cose_key):
-        """Fixture providing a mock PIN request dictionary."""
-        return {
-            self.PIN_REQ_PLATFORM_KEY: mock_ec_cose_key,  # platform_cose_key
-            self.PIN_REQ_PIN_HASH_ENC: b'encrypted_pin_hash'  # pin_hash_enc
-        }
-    
-    @pytest.fixture
-    def mock_crypto_components(self):
-        """Fixture providing mock cryptographic components for PIN token tests."""
-        # Test constants with descriptive names
-        SHARED_SECRET = b'12345678901234567890123456789012'  # Exactly 32 bytes for AES-256
-        DECRYPTED_PIN_HASH = b'decrypted_pin_hash'
-        PIN_AUTH_TOKEN = b'pin_auth_token' * 2  # 32 bytes to match expected size
-        ENCRYPTED_TOKEN = b'encrypted_token'
-        
-        # Create mock objects
-        mock_cipher = MagicMock()
-        mock_decryptor = MagicMock()
-        mock_encryptor = MagicMock()
-        
-        # Configure mock behavior
-        mock_decryptor.update.return_value = DECRYPTED_PIN_HASH
-        mock_decryptor.finalize.return_value = b''
-        
-        mock_encryptor.update.return_value = ENCRYPTED_TOKEN
-        mock_encryptor.finalize.return_value = b''
-        
-        mock_cipher.decryptor.return_value = mock_decryptor
-        mock_cipher.encryptor.return_value = mock_encryptor
-        
-        # Return all components for use in tests
-        return {
-            'shared_secret': SHARED_SECRET,
-            'decrypted_pin_hash': DECRYPTED_PIN_HASH,
-            'pin_auth_token': PIN_AUTH_TOKEN,
-            'encrypted_token': ENCRYPTED_TOKEN,
-            'cipher': mock_cipher,
-            'decryptor': mock_decryptor,
-            'encryptor': mock_encryptor
-        }
-    
-    # Removed duplicate method _setup_pin_token_mocks as it's replaced by _setup_pin_token_test
+    @pytest.mark.parametrize("protocol", [1, 2])
+    def test_get_pin_token_roundtrip(self, key_exchange_cid, protocol):
+        """getPinToken with real keys: encrypted PIN hash in, encrypted token out, protocol recorded."""
+        from soft_fido2.ctap import pinprotocols as pin_mod
+        AuthenticatorAPI._open_keys.pop(key_exchange_cid, None)
+        kp = AuthenticatorAPI._get_or_create_pin_token_kp(key_exchange_cid)
+        plat = pin_mod.generate_key_agreement_key()
+        shared = pin_mod.ecdh(plat, pin_mod.cose_public_key(kp.get_public()), protocol)
+        pin_hash = b'0123456789abcdef'
+        req = {3: pin_mod.cose_public_key(plat.public_key()), 6: pin_mod.encrypt(shared, pin_hash, protocol)}
+        if protocol != 1:
+            req[1] = protocol
+        token = b'\x11' * 32
+        with patch.object(AuthenticatorAPI, '_validate_pin', return_value=token) as vp:
+            rsp = AuthenticatorAPI.get_pin_token(req, key_exchange_cid)
+        vp.assert_called_once_with(pin_hash, key_exchange_cid, protocol)
+        assert pin_mod.decrypt(shared, rsp[2], protocol) == token
+        AuthenticatorAPI._open_keys.pop(key_exchange_cid, None)
 
-    def _verify_cipher_constructor_call(self, mock_cipher_constructor, expected_shared_secret):
-        """
-        Helper method to verify the cipher constructor was called correctly.
-        
-        Args:
-            mock_cipher_constructor: The mock Cipher constructor to verify
-            expected_shared_secret: The expected shared secret used for AES256
-            
-        Raises:
-            AssertionError: If the cipher constructor was not called correctly
-        """
-        # Verify the constructor was called once
-        mock_cipher_constructor.assert_called_once()
-        
-        # Extract the arguments with descriptive names
-        cipher_args, cipher_kwargs = mock_cipher_constructor.call_args
-        cipher_algorithm = cipher_args[0]
-        cipher_mode = cipher_args[1]
-        
-        # Import required types for verification
-        from cryptography.hazmat.primitives.ciphers import algorithms, modes
-        
-        # Verify the algorithm is AES256 with the expected shared secret
-        assert (isinstance(cipher_algorithm, algorithms.AES256.__class__) or
-                cipher_algorithm.__class__.__name__ == 'AES256'), "Cipher algorithm must be AES256"
-        
-        # Verify the mode is CBC with zero IV (as per CTAP2 spec)
-        assert (isinstance(cipher_mode, modes.CBC.__class__) or
-                cipher_mode.__class__.__name__ == 'CBC'), "Cipher mode must be CBC"
-        
+    def test_get_pin_token_invalid_pin(self, key_exchange_cid):
+        from soft_fido2.ctap import pinprotocols as pin_mod
+        AuthenticatorAPI._open_keys.pop(key_exchange_cid, None)
+        kp = AuthenticatorAPI._get_or_create_pin_token_kp(key_exchange_cid)
+        plat = pin_mod.generate_key_agreement_key()
+        shared = pin_mod.ecdh(plat, pin_mod.cose_public_key(kp.get_public()), 1)
+        req = {3: pin_mod.cose_public_key(plat.public_key()), 6: pin_mod.encrypt(shared, b'0' * 16, 1)}
+        with patch.object(AuthenticatorAPI, '_validate_pin', return_value=None):
+            assert AuthenticatorAPI.get_pin_token(req, key_exchange_cid) is None
+        AuthenticatorAPI._open_keys.pop(key_exchange_cid, None)
 
-    def _setup_pin_token_test(self, mock_crypto_components, pin_validation_result):
-       """
-       Helper method to set up a PIN token test with specific validation result.
-       
-       Args:
-           mock_crypto_components: Dictionary containing mock crypto components
-           pin_validation_result: The result to return from _validate_pin mock
-           
-       Returns:
-           Tuple containing:
-           - mock_decapsulate: Mock for the decapsulate method
-           - mock_cipher_constructor: Mock for the Cipher constructor
-           - mock_validate_pin: Mock for the _validate_pin method
-           - patch_context: Context manager for applying all patches
-       """
-       # Extract test values from fixtures for mocking
-       expected_shared_secret = mock_crypto_components['shared_secret']
-       
-       # Create mocks with appropriate return values
-       mock_decapsulate = MagicMock(return_value=expected_shared_secret)
-       mock_cipher_constructor = MagicMock(return_value=mock_crypto_components['cipher'])
-       mock_validate_pin = MagicMock(return_value=pin_validation_result)
-       
-       # Create a context manager for all patches
-       patch_context = patch.multiple(
-           AuthenticatorAPI,
-           decapsulate=mock_decapsulate,
-           _validate_pin=mock_validate_pin,
-           spec=True
-       )
-       
-       # Add the Cipher patch
-       cipher_patch = patch('soft_fido2.ctap.api.Cipher', mock_cipher_constructor)
-       
-       # Combine the patches
-       from contextlib import ExitStack
-       combined_context = ExitStack()
-       combined_context.enter_context(patch_context)
-       combined_context.enter_context(cipher_patch)
-       
-       return mock_decapsulate, mock_cipher_constructor, mock_validate_pin, combined_context
-
-    def _verify_pin_token_assertions(self, test_context):
-        """
-        Helper method to verify all assertions for PIN token tests.
-        
-        Args:
-            test_context: PinTokenTestContext containing all test parameters
-        """
-        # Verify decapsulation was called with correct parameters (including cid)
-        test_context.mock_decapsulate.assert_called_once_with(
-            test_context.mock_ec_cose_key,
-            test_context.key_exchange_cid
-        )
-        
-        # Verify cipher creation using the helper method
-        self._verify_cipher_constructor_call(
-            test_context.mock_cipher_constructor,
-            test_context.expected_shared_secret
-        )
-        
-        # Verify PIN hash decryption with correct parameters
-        test_context.mock_decryptor.update.assert_called_once_with(test_context.encrypted_pin_hash_param)
-        
-        # Verify PIN validation with correct parameters
-        test_context.mock_validate_pin.assert_called_once_with(
-            test_context.expected_decrypted_pin_hash,
-            test_context.key_exchange_cid
-        )
-        
-        # For valid PIN validation result, verify token encryption
-        if test_context.pin_validation_result is not None:
-            test_context.mock_encryptor.update.assert_called_once_with(test_context.pin_validation_result)
-        
-        # Verify final result matches expected result
-        assert test_context.result == test_context.expected_result, \
-            f"Test case '{test_context.test_case}' failed: result does not match expected"
-
-    @dataclass
-    class PinTokenTestContext:
-        """Data class for PIN token test context to improve readability and maintainability."""
-        mock_decapsulate: MagicMock
-        mock_cipher_constructor: MagicMock
-        mock_validate_pin: MagicMock
-        mock_decryptor: MagicMock
-        mock_encryptor: MagicMock
-        mock_ec_cose_key: Dict[int, Any]
-        expected_shared_secret: bytes
-        expected_decrypted_pin_hash: bytes
-        key_exchange_cid: bytes
-        encrypted_pin_hash_param: bytes
-        pin_validation_result: Optional[bytes]
-        test_case: str = ""
-        expected_result: Any = None
-        result: Any = None
-
-    def _prepare_pin_token_test(self, mock_crypto_components, mock_ec_cose_key, key_exchange_cid,
-                               mock_pin_req, pin_hash_enc, pin_validation_result):
-        """
-        Helper method to prepare the test context for a PIN token test.
-        
-        Args:
-            mock_crypto_components: Dictionary containing mock crypto components
-            mock_ec_cose_key: Mock EC COSE key
-            key_exchange_cid: Channel ID for key exchange
-            mock_pin_req: Mock PIN request dictionary
-            pin_hash_enc: The encrypted PIN hash to use in the test
-            pin_validation_result: The result to return from _validate_pin mock
-            
-        Returns:
-            Tuple containing:
-            - test_context: PinTokenTestContext with all test parameters
-            - patch_context: Context manager for applying all patches
-        """
-        # Update mock_pin_req with the parameterized encrypted PIN hash
-        mock_pin_req[self.PIN_REQ_PIN_HASH_ENC] = pin_hash_enc
-        
-        # Set up mocks and patches using the helper method
-        mock_decapsulate, mock_cipher_constructor, mock_validate_pin, patch_context = self._setup_pin_token_test(
-            mock_crypto_components, pin_validation_result
-        )
-        
-        # Create a test context with all parameters
-        test_context = self.PinTokenTestContext(
-            mock_decapsulate=mock_decapsulate,
-            mock_cipher_constructor=mock_cipher_constructor,
-            mock_validate_pin=mock_validate_pin,
-            mock_decryptor=mock_crypto_components['decryptor'],
-            mock_encryptor=mock_crypto_components['encryptor'],
-            mock_ec_cose_key=mock_ec_cose_key,
-            expected_shared_secret=mock_crypto_components['shared_secret'],
-            expected_decrypted_pin_hash=mock_crypto_components['decrypted_pin_hash'],
-            key_exchange_cid=key_exchange_cid,
-            encrypted_pin_hash_param=pin_hash_enc,
-            pin_validation_result=pin_validation_result
-        )
-        
-        return test_context, patch_context
-    
-    @pytest.mark.parametrize("test_case, pin_hash_enc, pin_validation_result, expected_result", [
-       # Test case 1: Valid PIN hash, successful validation
-       (
-           "valid_pin_hash",
-           b'encrypted_pin_hash',
-           b'pin_auth_token' * 2,  # 32 bytes token
-           {2: b'encrypted_token'}
-       ),
-       # Test case 2: Valid PIN hash, but validation fails (returns None)
-       (
-           "valid_pin_hash_invalid_passkey",
-           b'encrypted_pin_hash',
-           None,
-           None
-       ),
-       # Test case 3: Could add more test cases for different scenarios
-       # For example, testing error handling, edge cases, etc.
-    ])
-    def test_get_pin_token(self, mock_pin_token_setup, mock_ec_cose_key,
-                           key_exchange_cid, mock_pin_req, mock_crypto_components,
-                           test_case, pin_hash_enc, pin_validation_result, expected_result):
-        """
-        Parameterized test for the get_pin_token method of AuthenticatorAPI.
-        
-        This test verifies the method's behavior under different scenarios:
-        1. Valid PIN hash with successful validation
-        2. Valid PIN hash but validation fails
-        3. Additional scenarios can be added as needed
-        
-        Args:
-            test_case: Description of the test case for better error messages
-            pin_hash_enc: The encrypted PIN hash to use in the test
-            pin_validation_result: The result to return from _validate_pin mock
-            expected_result: The expected result from get_pin_token
-        """
-        # --- ARRANGE ---
-        # Prepare the test context and patches
-        test_context, patch_context = self._prepare_pin_token_test(
-            mock_crypto_components, mock_ec_cose_key, key_exchange_cid,
-            mock_pin_req, pin_hash_enc, pin_validation_result
-        )
-        
-        # Add test case and expected result to the context
-        test_context.test_case = test_case
-        test_context.expected_result = expected_result
-        
-        # Apply patches and execute test
-        with patch_context:
-            # --- ACT ---
-            test_context.result = AuthenticatorAPI.get_pin_token(mock_pin_req, key_exchange_cid)
-            
-            # --- ASSERT ---
-            # Verify all assertions using the helper method
-            self._verify_pin_token_assertions(test_context)
+    def test_get_pin_token_unsupported_protocol(self, key_exchange_cid):
+        from soft_fido2.ctap.error import CtapError
+        with pytest.raises(CtapError) as e:
+            AuthenticatorAPI.get_pin_token({1: 3, 3: {}, 6: b''}, key_exchange_cid)
+        assert e.value.status == 0x02
 
     def test_validate_pin_success(self, mock_environment):
         """Test successful PIN validation"""

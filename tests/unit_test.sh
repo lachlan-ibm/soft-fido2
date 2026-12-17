@@ -22,3 +22,5 @@ pytest test_ec_key_types.py
 pytest tpm_derivation_test.py
 pytest pqc_tests.py
 pytest u2f_up_gate_test.py
+pytest pin_protocol_test.py
+pytest hmac_secret_test.py

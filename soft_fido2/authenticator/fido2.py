@@ -1,7 +1,7 @@
 # Copyrite IBM 2022, 2025
 # IBM Confidential
 
-import hashlib, json, struct, re, base64, binascii, sys, array, os, logging
+import hashlib, hmac, json, struct, re, base64, binascii, sys, array, os, logging
 import cbor2 as cbor
 from typing import Optional, List, Union, Any
 
@@ -10,10 +10,22 @@ from cryptography.hazmat.primitives import serialization, hashes
 from cryptography.hazmat.backends import default_backend
 from cryptography import x509
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ..key_pair import KeyPair, KeyUtils
 from ..attestation import process_attestation_statement  as _build_att_stmt
 from ..symmetric_key import SymmetricKey
+
+
+class ClientError(Exception):
+    """WebAuthn client-side (user agent) failure, e.g. ``NotSupportedError`` / ``SyntaxError``.
+
+    ``name`` is the DOMException name; it is also the start of ``str(exc)``.
+    """
+
+    def __init__(self, name: str, detail: str = ""):
+        super().__init__(f"{name}: {detail}" if detail else name)
+        self.name = name
 
 
 class Fido2Authenticator(object):
@@ -465,21 +477,95 @@ class Fido2Authenticator(object):
         clientDataDict = {'origin': origin, 'challenge': self._urlb64_encode(pk['challenge']), 'type': mode}
         return json.dumps(clientDataDict)
 
-    def process_extension_inputs(self, extension_inputs, public_key):
-        ext_outputs = {}
+    _CRED_RANDOM_INFO = {True: b"hmac-secret CredRandomWithUV", False: b"hmac-secret CredRandomWithoutUV"}
+
+    def _get_cred_random(self, uv: bool, key_pair=None) -> Optional[bytes]:
+        """CredRandomWithUV / CredRandomWithoutUV, derived (not stored) from the credential's key material.
+
+        Returns None when the key type has no recoverable key material (e.g. RSA); CTAP says the
+        extension is then ignored (getAssertion) or reported as ``false`` (makeCredential).
+        """
+        kp = key_pair or self.kp
+        try:
+            key_material = KeyUtils._extract_key_material(kp.get_private(), self.hashAlg)
+        except ValueError:
+            return None
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                    info=self._CRED_RANDOM_INFO[bool(uv)]).derive(key_material)
+
+    def _hmac_secret_outputs(self, uv, salts, key_pair=None) -> Optional[bytes]:
+        """HMAC-SHA256(CredRandom, salt) for each 32 byte salt, concatenated; None if no CredRandom."""
+        cred_random = self._get_cred_random(uv, key_pair)
+        if cred_random is None:
+            return None
+        return b"".join(hmac.new(cred_random, s, hashlib.sha256).digest() for s in salts)
+
+    def _process_hmac_secret_make_credential(self, hmac_secret_input, key_pair=None) -> dict:
+        if hmac_secret_input is not True:
+            return {}
+        return {"hmac-secret": self._get_cred_random(True, key_pair) is not None}
+
+    @classmethod
+    def _strict_urlb64_decode(cls, s: str) -> bytes:
+        """Base64URL decode that rejects '', non-alphabet characters and impossible lengths (ValueError)."""
+        if not s or not re.fullmatch(r'[A-Za-z0-9_-]+', s):
+            raise ValueError("not base64url")
+        return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))   # len % 4 == 1 -> binascii.Error (ValueError)
+
+    @classmethod
+    def _prf_salt(cls, value: bytes) -> bytes:
+        return hashlib.sha256(b"WebAuthn PRF" + b"\x00" + value).digest()
+
+    @classmethod
+    def _prf_values(cls, values: dict) -> list:
+        """{'first': b64url, 'second': b64url?} -> [salt1, salt2?]   (_urlb64_decode takes BYTES)"""
+        salts = [cls._prf_salt(cls._urlb64_decode(values['first'].encode()))]
+        if values.get('second') is not None:
+            salts.append(cls._prf_salt(cls._urlb64_decode(values['second'].encode())))
+        return salts
+
+    def process_extension_inputs(self, extension_inputs, public_key, uv, creating, up=True,
+                                 key_pair=None, allow_ids=None, cred_id=None):
+        """-> (auth_ext_outputs: dict, client_ext_outputs: dict, uv_for_response: bool)"""
+        auth_out, client_out = {}, {}
         if 'credProps' in extension_inputs:
-            ext_outputs['credProps'] ={'rk': public_key.get('requireResidentKey', False)}
-        if 'prf' in extension_inputs:
-            prf_in = extension_inputs['prf']
-            if 'eval' not in extension_inputs['prf']:
-                raise RuntimeError(f"Unsupported prf extension format :: {prf_in}")
-            salt1 = hashlib.sha256(b"WebAuthn PRF").digest()
-            if 'second' in prf_in:
-                salt2 = hashlib.sha256(b"WebAuthn PRF").digest()
-            prf_in['hmac-secret'] = True
-            ext_outputs['prf'] = {}
-        
-        return cbor.dumps(ext_outputs) if ext_outputs else None
+            sel = public_key.get('authenticatorSelection', {})
+            client_out['credProps'] = {'rk': sel.get('residentKey') == 'required'
+                                       or bool(sel.get('requireResidentKey', False))}
+        prf = extension_inputs.get('prf')
+        if prf is None:
+            return auth_out, client_out, uv
+        if creating:
+            if prf.get('evalByCredential'):
+                raise ClientError("NotSupportedError", "prf.evalByCredential at registration")
+            auth_out = self._process_hmac_secret_make_credential(True, key_pair)
+            client_out['prf'] = {'enabled': auth_out.get('hmac-secret', False)}
+            return auth_out, client_out, uv
+
+        allow_ids = allow_ids or []                       # list of raw id bytes
+        if prf.get('evalByCredential') and not allow_ids:                     # WebAuthn step 1 (must precede step 2)
+            raise ClientError("NotSupportedError", "evalByCredential requires allowCredentials")
+        by_cred = {}
+        for k, v in (prf.get('evalByCredential') or {}).items():
+            try:
+                raw = self._strict_urlb64_decode(k)
+            except ValueError:
+                raise ClientError("SyntaxError", "evalByCredential key is not base64url")
+            if raw not in allow_ids:
+                raise ClientError("SyntaxError", "evalByCredential key not in allowCredentials")
+            by_cred[raw] = v
+        ev = by_cred.get(cred_id) or prf.get('eval')       # cred_id = raw bytes of this credential's id
+        client_out['prf'] = {}
+        if ev is None:
+            return auth_out, client_out, uv
+        uv = True                                          # prf is always CredRandomWithUV
+        plain = self._hmac_secret_outputs(uv, self._prf_values(ev), key_pair)
+        if plain is not None:
+            res = {'first': self._urlb64_encode(plain[:32])}
+            if len(plain) > 32:
+                res['second'] = self._urlb64_encode(plain[32:64])
+            client_out['prf']['results'] = res
+        return auth_out, client_out, uv
 
     def process_attested_credential_data(self, publicKey, credIdBytes):
         """create the attested credentail data for attestation requets
@@ -500,7 +586,7 @@ class Fido2Authenticator(object):
         attestedCredDataBytes += cbor.dumps(credPublicKeyCOSE)
         return attestedCredDataBytes
 
-    def build_authenticator_data(self, pk, attStmtFmt, keyPair, uv, up=True, be=False, bs=False, ext_inputs=None):
+    def build_authenticator_data(self, pk, attStmtFmt, keyPair, uv, up=True, be=False, bs=False, auth_ext_outputs=None):
         """Create the authenticator data for the attestation or assertion request.
 
         Args:
@@ -541,7 +627,9 @@ class Fido2Authenticator(object):
             flags |= 0x08
         if bs == True:
             flags |= 0x0F
-        authDataBytes += struct.pack("c", chr(flags).encode('utf-8'))
+        if auth_ext_outputs:
+            flags |= 0x80  # ED
+        authDataBytes.append(flags)
 
         #Add counter and increment if required
         authDataBytes += struct.pack(">I", self.counter)
@@ -552,10 +640,8 @@ class Fido2Authenticator(object):
             if self.cib is None:
                 self.cib = self._get_credential_id_bytes(keyPair)
             authDataBytes += self.process_attested_credential_data(keyPair.get_public(), self.cib)
-        if ext_inputs:
-            ext_outputs = self.process_extension_inputs(ext_inputs, pk)
-            if ext_outputs:
-                authDataBytes += ext_outputs
+        if auth_ext_outputs:
+            authDataBytes += cbor.dumps(auth_ext_outputs)
         authData = bytes(authDataBytes)
         return authData
 
@@ -636,7 +722,9 @@ class Fido2Authenticator(object):
         if self.cib is None:
             self._get_credential_id_bytes(keyPair)
 
-        authData = self.build_authenticator_data(pk, atteStmtFmt, keyPair, uv, up, be, bs)
+        exts = pk.get('extensions') if isinstance(pk.get('extensions'), dict) else {}
+        auth_ext, client_ext, uv = self.process_extension_inputs(exts, pk, uv, True, up=up, key_pair=keyPair)
+        authData = self.build_authenticator_data(pk, atteStmtFmt, keyPair, uv, up, be, bs, auth_ext_outputs=auth_ext)
         attStmt = self.process_attestation_statement(atteStmtFmt, clientDataHash, authData, self.cib, keyPair)
         attStmtFmt = str(re.sub('-self', '', atteStmtFmt))
         if atteStmtFmt.startswith('compound'):
@@ -651,7 +739,7 @@ class Fido2Authenticator(object):
             u'rawId': self.get_credential_id(keyPair),
             u'response': saar,
             u'type': u'public-key',
-            u'getClientExtensionResults': {}
+            u'getClientExtensionResults': client_ext
         }
         if self.transports is not None:
             spkc['getTransports'] = self.transports
@@ -717,11 +805,11 @@ class Fido2Authenticator(object):
             pkcro['timeout'] = options['timeout']
 
         pkcro['rpId'] = options['rpId']
-        if 'allowedCredentials' in options:
-            allowedCreds = options['allowedCredentials']
+        allowedCreds = options.get('allowCredentials', options.get('allowedCredentials'))
+        if allowedCreds is not None:
             pkcro['allowedCredentials'] = []
             for c in allowedCreds:
-                cred = {'type': c['type'], 'id': base64.urlsafe_b64decode(c['id'])}
+                cred = {'type': c['type'], 'id': self._urlb64_decode(c['id'].encode('UTF-8'))}
                 if 'transports' in c:
                     cred['transports'] = c['transports']
                 pkcro['allowedCredentials'].append(cred)
@@ -756,7 +844,12 @@ class Fido2Authenticator(object):
         """
         pk = cro["publicKey"]
         clientDataJSON = self.build_client_data_JSON(pk)
-        authData = self.build_authenticator_data(pk, None, keyPair, uv, up, be, bs)
+        exts = pk.get('extensions') if isinstance(pk.get('extensions'), dict) else {}
+        allow_ids = [c['id'] for c in pk.get('allowedCredentials', [])]
+        self.get_credential_id(keyPair)                   # populates self.cib
+        auth_ext, client_ext, uv = self.process_extension_inputs(
+            exts, pk, uv, False, up=up, key_pair=keyPair, allow_ids=allow_ids, cred_id=self.cib)
+        authData = self.build_authenticator_data(pk, None, keyPair, uv, up, be, bs, auth_ext_outputs=auth_ext)
         saar = {
             "clientDataJSON": str(base64.urlsafe_b64encode(clientDataJSON.encode('utf-8')), 'utf-8'),
             "authenticatorData": str(base64.urlsafe_b64encode(authData), 'utf-8')
@@ -774,7 +867,7 @@ class Fido2Authenticator(object):
             'rawId': self.get_credential_id(keyPair),
             'response': saar,
             'type': 'public-key',
-            'getClientExtensionResults': {}
+            'getClientExtensionResults': client_ext
         }
         if(cro.get('extensions', None) != None
                 and isinstance(cro['extensions'], dict)

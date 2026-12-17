@@ -7,13 +7,13 @@ user-presence, passkey resolution, attestation, and assertion output.
 
 from multiprocessing.synchronize import Lock
 
-from re import sub
-import base64, multiprocessing, os, threading, time, secrets, typing, logging, math
+import base64, multiprocessing, os, threading, time, typing, logging, math
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives import hashes
 
 from .constants import CBORStatusCode
+from .error import CtapError
+from . import pinprotocols as _pin
 from .packet import bcolors, colour_print
 
 from ..key_pair import KeyPair, KeyUtils
@@ -233,7 +233,13 @@ class AuthenticatorAPI(object):
             cls._lock.release()
 
     @classmethod
-    def _validate_pin(cls, pinHash: bytes, cid: bytes) -> typing.Optional[bytes]:
+    def get_pin_protocol(cls, cid):
+        """PIN/UV auth protocol the current pinUvAuthToken for this CID was issued under (None if no token)."""
+        with cls._lock:
+            return cls._open_keys.get(cid, {}).get('pin_protocol')
+
+    @classmethod
+    def _validate_pin(cls, pinHash: bytes, cid: bytes, protocol: int = 1) -> typing.Optional[bytes]:
         """
         Validates a PIN by attempting to decrypt passkey files in the FIDO_HOME directory.
         
@@ -254,7 +260,7 @@ class AuthenticatorAPI(object):
         fido_home_dir = os.path.realpath(os.environ["FIDO_HOME"])
         for passkey_file in cls._get_passkey_files(fido_home_dir):
             try:
-                return cls._process_passkey_file(passkey_file, pinHash, cid)
+                return cls._process_passkey_file(passkey_file, pinHash, cid, protocol)
             except Exception as e:
                 colour_print(
                     colour=bcolors.WARNING, 
@@ -353,7 +359,8 @@ class AuthenticatorAPI(object):
         )
 
     @classmethod
-    def _process_passkey_file(cls, passkey_file: str, pinHash: bytes, cid: bytes) -> typing.Optional[bytes]:
+    def _process_passkey_file(cls, passkey_file: str, pinHash: bytes, cid: bytes,
+                              protocol: int = 1) -> typing.Optional[bytes]:
         """
         Attempts to decrypt and process a passkey file.
         
@@ -378,7 +385,7 @@ class AuthenticatorAPI(object):
         cls._pin_retry = 5
         
         # Generate authentication token
-        pin_auth_token = secrets.token_bytes(32)
+        pin_auth_token = _pin.new_pin_token()
 
         with cls._lock:
             existing_pin_token_kp = cls._open_keys.get(cid, {}).get('pin_token_kp')
@@ -389,6 +396,7 @@ class AuthenticatorAPI(object):
                 'file': passkey_file,
                 'ph': pinHash,
                 'pinAuth': pin_auth_token,
+                'pin_protocol': protocol,
                 'pin_token_kp': existing_pin_token_kp,  # Preserve the pin_token_kp
                 'upv': 'verified',   # Correct PIN constitutes UV
                 'tStart': time.time() # Extend the expiry time
@@ -410,48 +418,23 @@ class AuthenticatorAPI(object):
         return {3: cls._pin_retry}
 
     @classmethod
-    def decapsulate(cls, ecCoseKey, cid: bytes):
-        """
-        Perform ECDH key exchange using the per-CID pin token key.
-        """
-        cose_type_to_curve_map = { #These are kind of made up, as per
-        #https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#pinProto1
-                    -25: ec.SECP256R1,
-                    -26: ec.SECP521R1
-                }
-        ec_pub_numbs = ec.EllipticCurvePublicNumbers(KeyUtils._bytes_to_long(ecCoseKey[-2]),
-                            KeyUtils._bytes_to_long(ecCoseKey[-3]),
-                            cose_type_to_curve_map[ecCoseKey[3]]())
-        pubkey = ec_pub_numbs.public_key()
+    def get_pin_token(cls, pin_req, cid):
+        #https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#getPinToken
+        logging.debug(f"pin_req: {pin_req}")
+        protocol = _pin.parse_protocol(pin_req.get(1))
+        platform_cose_key = pin_req[3]
+        pin_hash_enc = pin_req[6]
+        colour_print(colour=bcolors.OKPINK, component='Authenticator.get_pin_token',
+                     msg='protocol: {}; plat cose key: {}; pinHashEnc: {}'.format(protocol, platform_cose_key, pin_hash_enc))
         with cls._lock:
             if cid not in cls._open_keys or 'pin_token_kp' not in cls._open_keys[cid]:
                 raise ValueError(f"Pin token key not found for CID {cid.hex()}")
             pin_token_kp = cls._open_keys[cid]['pin_token_kp']
-        
-        shared_point = pin_token_kp.get_private().exchange(ec.ECDH(), pubkey)
-        hasher = hashes.Hash(hashes.SHA256())
-        hasher.update(shared_point)
-        return hasher.finalize()
-
-    @classmethod
-    def get_pin_token(cls, pin_req, cid):
-        #https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#getPinToken
-        logging.debug(f"pin_req: {pin_req}")
-        platform_cose_key = pin_req[3]
-        pin_hash_enc = pin_req[6]
-        colour_print(colour=bcolors.OKPINK, component='Authenticator.get_pin_token',
-                     msg='plat cose key: {}; pinHashEnc: {}'.format(platform_cose_key, pin_hash_enc))
-        sharedSecret = cls.decapsulate(platform_cose_key, cid)
-        colour_print(colour=bcolors.OKPINK, component='Authenticator.get_pin_token',
-                     msg='shared secret: {};'.format(sharedSecret))
-        cipher = Cipher(algorithms.AES256(sharedSecret), modes.CBC(bytes([0] * 16))) # nosemgrep part of the CTAP2 spec
-        decryptor = cipher.decryptor() # nosemgrep
-        pin_hash = decryptor.update(pin_hash_enc) + decryptor.finalize()
-        pinAuthToken = cls._validate_pin(pin_hash, cid)
+        shared = _pin.ecdh(pin_token_kp.get_private(), platform_cose_key, protocol)
+        pin_hash = _pin.decrypt_pin_hash(shared, pin_hash_enc, protocol)
+        pinAuthToken = cls._validate_pin(pin_hash, cid, protocol)
         if pinAuthToken != None:
-            encryptor = cipher.encryptor()
-            pinAuthTokenEnc = encryptor.update(pinAuthToken) + encryptor.finalize()
-            return {2: pinAuthTokenEnc}
+            return {2: _pin.encrypt(shared, pinAuthToken, protocol)}
         return None
 
     @classmethod
@@ -618,8 +601,17 @@ class AuthenticatorAPI(object):
             return CBORStatusCode.CTAP2_ERR_CREDENTIAL_EXCLUDED, None, None
 
         authenticator, cred_id = cls._create_authenticator(rp['id'], passkey, pkCredsParams)
-        authData = authenticator.build_authenticator_data({'rp': rp}, 
-                                attestation, authenticator.kp, uv=True, up=True, be=False, bs=False)
+        uv = cls.get_user_state(cid) == "verified"
+        exts = exts or {}
+        try:
+            kag = None
+            if "hmac-secret-mc" in exts:  # only then is a platform key agreement needed
+                kag = cls._get_or_create_pin_token_kp(cid).get_private()
+            auth_ext = cls._hmac_secret_mc_outputs(authenticator, exts, uv, kag)
+        except CtapError as e:
+            return CBORStatusCode(e.status), None, None
+        authData = authenticator.build_authenticator_data({'rp': rp}, attestation, authenticator.kp,
+                                uv=uv, up=True, be=False, bs=False, auth_ext_outputs=auth_ext)
         colour_print(colour=bcolors.OKPINK, component='Authenticator.attestation_out',
                     msg=f'credId: {cred_id}; toSign: {base64.b64encode(bytes([*authData, *clientDataHash])).decode()}')
         attStmt = authenticator.process_attestation_statement(attestation,
@@ -634,8 +626,59 @@ class AuthenticatorAPI(object):
         return None, authData, attStmt
 
 
+
     @classmethod
-    def _maybe_next_assertion(cls, rpId, ca_kp, ca_x5c, clientDataHash, cred):
+    def _process_hmac_secret(cls, authenticator, hmac_secret_input, uv, up, key_agreement_private):
+        """CTAP 2.3 section 12.7 getAssertion processing (also used for hmac-secret-mc, section 12.8)."""
+        inp = hmac_secret_input
+        if not isinstance(inp, dict) or not all(k in inp for k in (1, 2, 3)):
+            raise CtapError(CBORStatusCode.CTAP2_ERR_MISSING_PARAMETER)
+        salt_enc, salt_auth = inp[2], inp[3]
+        if not isinstance(salt_enc, bytes) or not isinstance(salt_auth, bytes):
+            raise CtapError(CBORStatusCode.CTAP2_ERR_INVALID_CBOR)
+        protocol = inp.get(4, 1)
+        if protocol not in _pin.PROTOCOLS:
+            raise CtapError(CBORStatusCode.CTAP1_ERR_INVALID_PARAMETER)  # only advertised protocols
+        if not up:
+            raise CtapError(CBORStatusCode.CTAP2_ERR_UNSUPPORTED_OPTION)
+        shared = _pin.ecdh(key_agreement_private, inp[1], protocol)
+        if not _pin.verify(shared, salt_enc, salt_auth, protocol):
+            raise CtapError(CBORStatusCode.CTAP2_ERR_PIN_AUTH_INVALID)
+        salts = _pin.decrypt(shared, salt_enc, protocol)
+        if len(salts) not in (32, 64):
+            raise CtapError(CBORStatusCode.CTAP1_ERR_INVALID_PARAMETER)
+        outputs = authenticator._hmac_secret_outputs(
+            uv, [salts[i:i + 32] for i in range(0, len(salts), 32)], authenticator.kp)
+        if outputs is None:
+            return {}                    # CTAP: no CredRandom -> ignore the extension
+        return {"hmac-secret": _pin.encrypt(shared, outputs, protocol)}
+
+    @classmethod
+    def _hmac_secret_mc_outputs(cls, authenticator, extensions, uv, key_agreement_private):
+        """makeCredential ``extensions`` map -> authenticator extension outputs (section 12.7 + 12.8)."""
+        out = authenticator._process_hmac_secret_make_credential(
+            extensions.get("hmac-secret"), authenticator.kp)
+        if "hmac-secret-mc" in extensions:
+            if extensions.get("hmac-secret") is not True:
+                raise CtapError(CBORStatusCode.CTAP2_ERR_MISSING_PARAMETER)
+            res = cls._process_hmac_secret(authenticator, extensions["hmac-secret-mc"], uv, True,
+                                           key_agreement_private)
+            if "hmac-secret" in res:
+                out["hmac-secret-mc"] = res["hmac-secret"]
+        return out
+
+    @classmethod
+    def _hmac_secret_outputs(cls, authenticator, exts, uv, cid):
+        hs = (exts or {}).get("hmac-secret")
+        if hs is None:
+            return {}
+        kp = cls._open_keys.get(cid, {}).get('pin_token_kp')
+        if kp is None:
+            raise CtapError(CBORStatusCode.CTAP2_ERR_PIN_AUTH_INVALID)   # platform never fetched a key agreement key
+        return cls._process_hmac_secret(authenticator, hs, uv, True, kp.get_private())
+
+    @classmethod
+    def _maybe_next_assertion(cls, rpId, ca_kp, ca_x5c, clientDataHash, cred, exts, uv, cid):
         seed = KeyUtils.get_passkey_seed(
             rpId.encode(),
             ca_kp.get_private(),
@@ -650,8 +693,9 @@ class AuthenticatorAPI(object):
         _authenticator = Fido2Authenticator(credId=cred.get('id'), aaguid=[0] * 16,
                                             caKeyPair=ca_kp, caCert=ca_x5c, sKey=skey)
         #Generate the assertion response data
+        auth_ext = cls._hmac_secret_outputs(_authenticator, exts, uv, cid)
         authData = _authenticator.build_authenticator_data({'rpId': rpId}, 'packed',
-                                    _authenticator.kp, True, up=True, be=False, bs=False)
+                                    _authenticator.kp, uv, up=True, be=False, bs=False, auth_ext_outputs=auth_ext)
         sig = _authenticator.assertion_signature(authData, clientDataHash, _authenticator.kp)
         userHandle = cred.get("user")
         credential = {
@@ -662,7 +706,7 @@ class AuthenticatorAPI(object):
 
 
     @classmethod
-    def _maybe_platform_assertion(cls, rpId, clientDataHash, allowedList):
+    def _maybe_platform_assertion(cls, rpId, clientDataHash, allowedList, exts, uv, cid):
         plat_key = KeyUtils._get_platform_kp()
         seed = KeyUtils.get_passkey_seed(
             rpId.encode(),
@@ -682,14 +726,17 @@ class AuthenticatorAPI(object):
                 _authenticator = Fido2Authenticator(credId=cred_id, aaguid=[0] * 16,
                                                     caKeyPair=plat_key, caCert=None, sKey=skey)
                 #Generate the assertion response data
+                auth_ext = cls._hmac_secret_outputs(_authenticator, exts, uv, cid)
                 authData = _authenticator.build_authenticator_data({'rpId': rpId}, 'packed',
-                                    _authenticator.kp, True, up=True, be=False, bs=False)
+                                    _authenticator.kp, uv, up=True, be=False, bs=False, auth_ext_outputs=auth_ext)
                 sig = _authenticator.assertion_signature(authData, clientDataHash, _authenticator.kp)
                 credential = {
                         "id": cred_id,
                         "type" : "public-key"
                     }
                 return None, credential, authData, sig, None
+            except CtapError:
+                raise
             except Exception as e:
                 colour_print(colour=bcolors.FAIL, component='FIDO2Authenticator.assertion_out',
                             msg=f'Could not retrieve key pair from credential id {cred} and platform KeyPair')
@@ -699,29 +746,35 @@ class AuthenticatorAPI(object):
 
     @classmethod
     def assertion_out(cls, rpId, clientDataHash, allowedList, exts, cid):
-        if cid in cls._open_keys.keys() and isinstance(cls._open_keys[cid].get('kp'), KeyPair): ## Try return a res cred assertion
-            passkey = cls._open_keys[cid]
-            ca_x5c = passkey.get('x5c')
-            ca_kp = passkey.get('kp')
-            if 'ph' in passkey and 'file' in passkey:
-                resCreds = KeyUtils._load_passkey(passkey['ph'],
-                            passkey['file']).get('res.creds')
-                if resCreds != None and isinstance(resCreds, list):
-                    colour_print(colour=bcolors.OKPINK, component='FIDO2Authenticator.assertion_out',
-                                msg='passkey has resident credentials, adding them to allowed list')
-                    for cred in resCreds:
-                        if cred.get('rp.id') == rpId:
-                            allowedList += [{'id': cred.get('cred.id'), 'user': cred.get('user.id')}]
-                for cred in allowedList:
-                    try:
-                        return cls._maybe_next_assertion(rpId, ca_kp, ca_x5c, clientDataHash, cred)
-                    except Exception as e:
-                        colour_print(colour=bcolors.FAIL, component='FIDO2Authenticator.assertion_out',
-                                    msg=f'Could not retrieve key pair from credential id {cred}')
-                        logging.exception(e, stack_info=True)
-                        continue
-        ## No resident or passkeyCA credentials...try platform key
-        return cls._maybe_platform_assertion(rpId, clientDataHash, allowedList)
+        uv = cls.get_user_state(cid) == "verified"
+        try:
+            if cid in cls._open_keys.keys() and isinstance(cls._open_keys[cid].get('kp'), KeyPair): ## Try return a res cred assertion
+                passkey = cls._open_keys[cid]
+                ca_x5c = passkey.get('x5c')
+                ca_kp = passkey.get('kp')
+                if 'ph' in passkey and 'file' in passkey:
+                    resCreds = KeyUtils._load_passkey(passkey['ph'],
+                                passkey['file']).get('res.creds')
+                    if resCreds != None and isinstance(resCreds, list):
+                        colour_print(colour=bcolors.OKPINK, component='FIDO2Authenticator.assertion_out',
+                                    msg='passkey has resident credentials, adding them to allowed list')
+                        for cred in resCreds:
+                            if cred.get('rp.id') == rpId:
+                                allowedList += [{'id': cred.get('cred.id'), 'user': cred.get('user.id')}]
+                    for cred in allowedList:
+                        try:
+                            return cls._maybe_next_assertion(rpId, ca_kp, ca_x5c, clientDataHash, cred, exts, uv, cid)
+                        except CtapError:
+                            raise
+                        except Exception as e:
+                            colour_print(colour=bcolors.FAIL, component='FIDO2Authenticator.assertion_out',
+                                        msg=f'Could not retrieve key pair from credential id {cred}')
+                            logging.exception(e, stack_info=True)
+                            continue
+            ## No resident or passkeyCA credentials...try platform key
+            return cls._maybe_platform_assertion(rpId, clientDataHash, allowedList, exts, uv, cid)
+        except CtapError as e:
+            return CBORStatusCode(e.status), None, None, None, None
 
 
     @classmethod

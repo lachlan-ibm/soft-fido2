@@ -10,9 +10,10 @@ U2F (_u2f_*) methods delegate to U2FHandler.
 
 import os, threading, time, typing, logging, queue
 import cbor2 as cbor
-from cryptography.hazmat.primitives import hashes, hmac
 
 from .constants import CommandByte, CBORStatusCode
+from .error import CtapError
+from . import pinprotocols as _pin
 from .api import AuthenticatorAPI
 from .pending import KeepAliveWorker
 from .packet import bcolors, colour_print, dump_bytes
@@ -326,17 +327,13 @@ class CBORCommand(object):
                     msg=f'User presence denied or timeout for context: {context}')
         return False
 
-    def _verify_pin_token(self, clientDataHash, pinUvAuthParam):
-        if pinUvAuthParam not in [None, b'']:
-            pinAuth = AuthenticatorAPI.get_pin_auth_token(self.cid)
-            # Verify token using client data hash
-            h = hmac.HMAC(pinAuth, hashes.SHA256())
-            h.update(clientDataHash)
-            sig = h.finalize()
-            if pinUvAuthParam != sig[:16]: # valid if the first 16 bytes of sig match req pinUvAuthParam
-                return False
-            return True
-        return False
+    def _verify_pin_token(self, clientDataHash, pinUvAuthParam, protocol=1):
+        if pinUvAuthParam in [None, b'']:
+            return False
+        pinAuth = AuthenticatorAPI.get_pin_auth_token(self.cid)
+        if pinAuth is None or protocol != AuthenticatorAPI.get_pin_protocol(self.cid):
+            return False
+        return _pin.verify(pinAuth, clientDataHash, pinUvAuthParam, protocol)
 
     def _client_pin(self, ba):
         # https://fidoalliance.org/specs/fido-v2.2-rd-20230321/fido-client-to-authenticator-protocol-v2.2-rd-20230321.html#authenticatorClientPIN
@@ -353,7 +350,10 @@ class CBORCommand(object):
         sub_cmd = req_data[2]
         colour_print(colour=bcolors.OKGREEN, component='CBORCommand._client_pin',
                      msg='pin sub_cmd: {}'.format(sub_cmd))
-        rsp = pin_sub_cmds[sub_cmd](req_data, self.cid)
+        try:
+            rsp = pin_sub_cmds[sub_cmd](req_data, self.cid)
+        except CtapError as e:
+            return self._set_rsp_fields(list(int(e.status).to_bytes(1, 'big')))
         result = (self.CBORStatusCode.CTAP2_ERR_PIN_INVALID).to_bytes(1, 'big')
         if rsp != None:
             result = (self.CBORStatusCode.CTAP2_OK).to_bytes(1, 'big') + cbor.dumps(rsp)
@@ -383,12 +383,12 @@ class CBORCommand(object):
 
         result: dict[int, typing.Any] = {
             0x01: ["FIDO_2_1", "FIDO_2_0"],
-            0x02: ['hmac-secret'],
+            0x02: ['hmac-secret', 'hmac-secret-mc'],
             #0x03: b"\xF1D0" * 4,
             0x03: b"\x00" * 16,
             0x04: {'rk': True, 'up': True, 'plat': False, 'clientPin': True},
             0x05: 1200,
-            0x06: [1],
+            0x06: [2, 1],
         }
 
         if ctap1_mode:
@@ -434,8 +434,12 @@ class CBORCommand(object):
         
         pinAuth = req.get(0x08)
         if pinAuth: # If pinAuth is present, validate it
+            try:
+                protocol = _pin.parse_protocol(req.get(0x09))
+            except CtapError as e:
+                return self._set_rsp_fields(list(int(e.status).to_bytes(1, 'big')))
             result = (self.CBORStatusCode.CTAP2_ERR_PUAT_REQUIRED).to_bytes(1, 'big')
-            if not self._verify_pin_token(req.get(0x01), pinAuth):
+            if not self._verify_pin_token(req.get(0x01), pinAuth, protocol):
                 if self.cid in AuthenticatorAPI._open_keys:
                     result = (self.CBORStatusCode.CTAP2_ERR_PIN_AUTH_INVALID).to_bytes(1, 'big')
                 return self._set_rsp_fields(list(result))
@@ -492,7 +496,11 @@ class CBORCommand(object):
             return self._set_rsp_fields(list((self.CBORStatusCode.CTAP2_ERR_PUAT_REQUIRED).to_bytes(1, 'big')))
 
         if pinAuth: # If pinAuth is present, validate it
-            if not self._verify_pin_token(req.get(0x02), pinAuth):
+            try:
+                protocol = _pin.parse_protocol(req.get(0x07))
+            except CtapError as e:
+                return self._set_rsp_fields(list(int(e.status).to_bytes(1, 'big')))
+            if not self._verify_pin_token(req.get(0x02), pinAuth, protocol):
                 result = (self.CBORStatusCode.CTAP2_ERR_PUAT_REQUIRED).to_bytes(1, 'big')
                 if self.cid in AuthenticatorAPI._open_keys:
                     result = (self.CBORStatusCode.CTAP2_ERR_PIN_AUTH_INVALID).to_bytes(1, 'big')
